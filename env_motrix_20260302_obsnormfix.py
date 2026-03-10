@@ -1,0 +1,357 @@
+﻿# env_motrix.py
+import motrixsim as mtx
+import numpy as np
+import math
+from scipy.spatial.transform import Rotation
+from reward import compute_reward_and_done
+
+
+class StewartEnv:
+    def __init__(self, xml_path="model.xml"):
+        # === 完全照搬你 main.py ===
+        self.model = mtx.load_model(xml_path)
+        self.data = mtx.SceneData(self.model)
+        mtx.forward_kinematic(self.model, self.data)
+
+        self.top = self.model.get_body("top")
+        self.ball = self.model.get_body("ball")
+
+        self.top_pos_init = self.top.get_pose(self.data)[0:3]
+
+        self.bottom_connect_pos = []
+        self.leg_length_init = []
+        self.top_connect_offset = []
+
+        for i in range(3):
+            for j in range(2):
+                top_connect = self.model.get_link(f"top_connect{j}{i}")
+                leg = self.model.get_link(f"leg{j}{i}")
+                self.bottom_connect_pos.append(leg.get_pose(self.data)[0:3])
+                top_connect_pos = top_connect.get_pose(self.data)[0:3]
+                self.leg_length_init.append(
+                    np.linalg.norm(top_connect_pos - self.bottom_connect_pos[-1])
+                )
+                self.top_connect_offset.append(top_connect_pos - self.top_pos_init)
+
+        self.actuators = [self.model.get_actuator(f"a{i}") for i in range(6)]
+        self.phy_steps = math.ceil(0.02 / self.model.options.timestep)
+
+        # RL 控制目标
+        self.target_pos = self.top_pos_init.copy()
+        self.target_rot = Rotation.from_euler("xyz", [0, 0, 0], degrees=True)
+
+        self.target_pos_min = self.target_pos - np.array([0.5, 0.5, 0.5])
+        self.target_pos_max = self.target_pos + np.array([0.5, 0.5, 0.5])
+
+        self.prev_ball_pos = self.ball.get_pose(self.data)[0:3].copy()
+        self.last_ball_vel = np.zeros(3, dtype=float)
+        top_pose_init = self.top.get_pose(self.data)
+        quat_xyzw_init = np.array(top_pose_init[3:7], dtype=float)
+        if not np.isfinite(quat_xyzw_init).all() or np.linalg.norm(quat_xyzw_init) < 1e-6:
+            quat_xyzw_init = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        self.prev_top_rot = Rotation.from_quat(quat_xyzw_init)
+        self.filtered_top_ang_vel = np.zeros(3, dtype=float)
+        self.last_top_ang_vel = np.zeros(3, dtype=float)
+        self.dt = float(self.model.options.timestep) * self.phy_steps
+
+        # task-specific parameters
+        self.platform_radius = 0.8
+        self.top_surface_offset = 0.1
+        self.ball_radius = 0.10
+        self.init_tilt_deg = 12.0
+        self.min_init_tilt_deg = 5.0
+        self.init_ball_radius_ratio = 0.5
+        self.prev_rel_xy = None
+        self.still_xy = 0.10
+        self.still_vel = 0.055
+        self.still_top_ang_vel = 0.25
+        self.slow_vel = 0.12
+        self.k_still = 6.0
+        self.still_steps_needed = 8
+        self.still_steps = 0
+        self.vel_smooth = 0.25
+        self.filtered_ball_vel = np.zeros(3, dtype=float)
+        self.k_center = 2.2
+        self.k_progress = 1.0
+        self.k_action = 0.18
+        self.k_action_delta = 0.09
+        self.k_vel = 0.7
+        self.k_tilt = 0.015
+        self.k_time = 0.02
+        self.k_slow = 1.2
+        self.k_center_bonus = 0.2
+        self.k_unstable = 0.45
+        self.k_top_ang = 0.12
+        self.progress_clip = 0.05
+        self.action_smooth = 0.35
+        self.prev_action_exec = np.zeros(6, dtype=float)
+
+    # === 你原 main.py 的逆解，原封不动 ===
+    def compute_leg_joint_pos(self, i, target_pos, target_rot):
+        expected_connect_pos = target_pos + target_rot.apply(self.top_connect_offset[i])
+        return (
+            np.linalg.norm(expected_connect_pos - self.bottom_connect_pos[i])
+            - self.leg_length_init[i]
+        )
+
+    def reset(self, spawn_ball=True, settle_time=1.0):
+        self.data = mtx.SceneData(self.model)
+        mtx.forward_kinematic(self.model, self.data)
+
+        self.target_pos = self.top_pos_init.copy()
+        roll = np.random.choice([-1.0, 1.0]) * np.random.uniform(self.min_init_tilt_deg, self.init_tilt_deg)
+        pitch = np.random.choice([-1.0, 1.0]) * np.random.uniform(self.min_init_tilt_deg, self.init_tilt_deg)
+        self.target_rot = Rotation.from_euler("xyz", [roll, pitch, 0.0], degrees=True)
+
+        if self.top.floatingbase is not None:
+            self.top.floatingbase.set_translation(self.data, self.target_pos)
+            self.top.floatingbase.set_rotation(self.data, self.target_rot.as_quat())
+            self.top.floatingbase.set_global_linear_velocity(self.data, [0.0, 0.0, 0.0])
+            self.top.floatingbase.set_global_angular_velocity(self.data, [0.0, 0.0, 0.0])
+
+        # hide ball initially
+        if self.ball.floatingbase is not None:
+            self.ball.floatingbase.set_translation(self.data, [0.0, 0.0, -10.0])
+            self.ball.floatingbase.set_rotation(self.data, [0.0, 0.0, 0.0, 1.0])
+            self.ball.floatingbase.set_global_linear_velocity(self.data, [0.0, 0.0, 0.0])
+            self.ball.floatingbase.set_global_angular_velocity(self.data, [0.0, 0.0, 0.0])
+
+        # allow platform to settle before spawning the ball
+        if settle_time > 0.0:
+            settle_steps = max(1, int(round(settle_time / self.dt)))
+            for _ in range(settle_steps):
+                for i in range(6):
+                    q = self.compute_leg_joint_pos(i, self.target_pos, self.target_rot)
+                    self.actuators[i].set_ctrl(self.data, q)
+                mtx.step(self.model, self.data)
+
+        if spawn_ball:
+            self.spawn_ball()
+        else:
+            mtx.forward_kinematic(self.model, self.data)
+
+        for i in range(6):
+            self.actuators[i].set_ctrl(self.data, 0.0)
+
+        self.prev_ball_pos = self.ball.get_pose(self.data)[0:3].copy()
+        self.last_ball_vel = np.zeros(3, dtype=float)
+        self.last_top_ang_vel = np.zeros(3, dtype=float)
+        self.filtered_ball_vel = np.zeros(3, dtype=float)
+        self.filtered_top_ang_vel = np.zeros(3, dtype=float)
+        top_pose = self.top.get_pose(self.data)
+        quat_xyzw = np.array(top_pose[3:7], dtype=float)
+        if not np.isfinite(quat_xyzw).all() or np.linalg.norm(quat_xyzw) < 1e-6:
+            quat_xyzw = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        self.prev_top_rot = Rotation.from_quat(quat_xyzw)
+        self.prev_rel_xy = self._compute_rel_xy()
+        self.still_steps = 0
+        self.prev_action_exec = np.zeros(6, dtype=float)
+
+        return self._get_obs()
+
+    def spawn_ball(self):
+        # randomize ball position on the platform (local frame)
+        r = self.platform_radius * self.init_ball_radius_ratio * np.sqrt(np.random.uniform(0.0, 1.0))
+        theta = np.random.uniform(0.0, 2.0 * np.pi)
+        local_xy = np.array([r * np.cos(theta), r * np.sin(theta), 0.0], dtype=float)
+        local_z = self.top_surface_offset + self.ball_radius
+        local_pos = np.array([local_xy[0], local_xy[1], local_z], dtype=float)
+        world_pos = self.target_pos + self.target_rot.apply(local_pos)
+
+        if self.ball.floatingbase is not None:
+            self.ball.floatingbase.set_translation(self.data, world_pos)
+            self.ball.floatingbase.set_rotation(self.data, [0.0, 0.0, 0.0, 1.0])
+            self.ball.floatingbase.set_global_linear_velocity(self.data, [0.0, 0.0, 0.0])
+            self.ball.floatingbase.set_global_angular_velocity(self.data, [0.0, 0.0, 0.0])
+
+        mtx.forward_kinematic(self.model, self.data)
+        self.prev_ball_pos = self.ball.get_pose(self.data)[0:3].copy()
+        self.last_ball_vel = np.zeros(3, dtype=float)
+        self.last_top_ang_vel = np.zeros(3, dtype=float)
+        self.filtered_top_ang_vel = np.zeros(3, dtype=float)
+        top_pose = self.top.get_pose(self.data)
+        quat_xyzw = np.array(top_pose[3:7], dtype=float)
+        if not np.isfinite(quat_xyzw).all() or np.linalg.norm(quat_xyzw) < 1e-6:
+            quat_xyzw = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        self.prev_top_rot = Rotation.from_quat(quat_xyzw)
+
+    def step(self, action):
+        raw_action = np.clip(action, -1.0, 1.0)
+        action = (
+            self.action_smooth * raw_action
+            + (1.0 - self.action_smooth) * self.prev_action_exec
+        )
+        action_delta = action - self.prev_action_exec
+        self.prev_action_exec = action
+
+        # action = Δx Δy Δz Δroll Δpitch Δyaw
+        self._apply_pose_delta(action)
+
+        for i in range(6):
+            q = self.compute_leg_joint_pos(i, self.target_pos, self.target_rot)
+            self.actuators[i].set_ctrl(self.data, q)
+
+        for _ in range(self.phy_steps):
+            mtx.step(self.model, self.data)
+
+        obs = self._get_obs()
+        reward, done, info = compute_reward_and_done(
+            self.model,
+            self.data,
+            action,
+            platform_radius=self.platform_radius,
+            top_surface_offset=self.top_surface_offset,
+            ball_radius=self.ball_radius,
+            k_center=self.k_center,
+            k_progress=self.k_progress,
+            k_action=self.k_action,
+            k_action_delta=self.k_action_delta,
+            k_vel=self.k_vel,
+            k_tilt=self.k_tilt,
+            k_time=self.k_time,
+            k_still=self.k_still,
+            k_slow=self.k_slow,
+            k_center_bonus=self.k_center_bonus,
+            k_unstable=self.k_unstable,
+            k_top_ang=self.k_top_ang,
+            progress_clip=self.progress_clip,
+            still_xy=self.still_xy,
+            still_vel=self.still_vel,
+            still_top_ang=self.still_top_ang_vel,
+            slow_vel=self.slow_vel,
+            prev_rel_xy=self.prev_rel_xy,
+            ball_vel=self.last_ball_vel,
+            top_ang_vel=self.last_top_ang_vel,
+            action_delta=action_delta,
+        )
+        # update for next step's progress reward
+        if isinstance(info, dict) and "rel_xy" in info:
+            self.prev_rel_xy = float(info["rel_xy"])
+        else:
+            self.prev_rel_xy = self._compute_rel_xy()
+
+        if isinstance(info, dict):
+            rel_xy = info.get("rel_xy")
+            ball_vel = info.get("ball_vel")
+            top_ang_vel = info.get("top_ang_vel")
+        else:
+            rel_xy = None
+            ball_vel = None
+            top_ang_vel = None
+
+        vel_mag = None
+        if ball_vel is not None:
+            vel_mag = float(np.linalg.norm(ball_vel))
+
+        if (
+            rel_xy is not None
+            and vel_mag is not None
+            and rel_xy <= self.still_xy
+            and vel_mag <= self.still_vel
+        ):
+            self.still_steps += 1
+        else:
+            self.still_steps = 0
+
+        # Require a stillness streak to finish; avoid one-step termination and
+        # avoid repeating terminal still bonus every step while building streak.
+        if done and isinstance(info, dict) and info.get("reason") == "still_success" and self.still_steps_needed > 1:
+            terms = info.get("reward_terms")
+            if isinstance(terms, dict):
+                still_bonus = float(terms.get("still_bonus", 0.0))
+                reward -= still_bonus
+                terms["still_bonus"] = 0.0
+                terms["total"] = float(reward)
+                info["reward_terms"] = terms
+            info["reason"] = "still_hold"
+            done = False
+
+        if (not done) and self.still_steps_needed > 1 and self.still_steps >= self.still_steps_needed:
+            done = True
+            reward += self.k_still
+            if isinstance(info, dict):
+                terms = info.get("reward_terms")
+                if isinstance(terms, dict):
+                    terms["still_bonus"] = float(terms.get("still_bonus", 0.0)) + self.k_still
+                    terms["total"] = float(reward)
+                info = {
+                    **info,
+                    "reason": "still_streak",
+                    "still_steps": self.still_steps,
+                    "reward_terms": terms if isinstance(terms, dict) else info.get("reward_terms"),
+                }
+
+        if done and isinstance(info, dict) and info.get("reason") not in {"still_success", "still_streak"}:
+            self.still_steps = 0
+        return obs, reward, done, info
+
+    def _apply_pose_delta(self, action):
+        pos_scale = 0.02
+        rot_scale = 1.0  # degrees
+
+        self.target_pos += action[:3] * pos_scale
+        self.target_pos = np.clip(self.target_pos,
+                                  self.target_pos_min,
+                                  self.target_pos_max)
+
+        drot = Rotation.from_euler("xyz", action[3:] * rot_scale, degrees=True)
+        try:
+            new_rot = drot * self.target_rot
+        except ValueError:
+            # fallback if rotation state becomes invalid
+            new_rot = drot * Rotation.from_euler("xyz", [0.0, 0.0, 0.0], degrees=True)
+        roll, pitch, yaw = new_rot.as_euler("xyz", degrees=True)
+        roll = np.clip(roll, -15.0, 15.0)
+        pitch = np.clip(pitch, -15.0, 15.0)
+        self.target_rot = Rotation.from_euler("xyz", [roll, pitch, yaw], degrees=True)
+
+    def _get_obs(self):
+        top_pose = self.top.get_pose(self.data)
+        ball_pose = self.ball.get_pose(self.data)
+        top_pos = np.array(top_pose[0:3], dtype=float)
+        ball_pos = np.array(ball_pose[0:3], dtype=float)
+
+        # Finite-difference velocity (MotrixSim lacks get_velocity)
+        ball_vel = (ball_pos - self.prev_ball_pos) / self.dt
+        self.prev_ball_pos = ball_pos
+        # Smooth velocity to reduce jitter in stillness detection.
+        self.filtered_ball_vel = (
+            self.vel_smooth * ball_vel
+            + (1.0 - self.vel_smooth) * self.filtered_ball_vel
+        )
+        self.last_ball_vel = self.filtered_ball_vel
+
+        quat_xyzw = np.array(top_pose[3:7], dtype=float)
+        if not np.isfinite(quat_xyzw).all() or np.linalg.norm(quat_xyzw) < 1e-6:
+            quat_xyzw = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        rot_world_to_top = Rotation.from_quat(quat_xyzw)
+        drot = rot_world_to_top * self.prev_top_rot.inv()
+        top_ang_vel = drot.as_rotvec() / max(self.dt, 1e-8)
+        if not np.isfinite(top_ang_vel).all():
+            top_ang_vel = np.zeros(3, dtype=float)
+        self.filtered_top_ang_vel = (
+            self.vel_smooth * top_ang_vel
+            + (1.0 - self.vel_smooth) * self.filtered_top_ang_vel
+        )
+        self.last_top_ang_vel = self.filtered_top_ang_vel
+        self.prev_top_rot = rot_world_to_top
+        rel = rot_world_to_top.inv().apply(ball_pos - top_pos)
+        roll, pitch, _ = rot_world_to_top.as_euler("xyz", degrees=True)
+        roll_norm = roll / 15.0
+        pitch_norm = pitch / 15.0
+
+        # obs: ball_pos(3) + filtered_ball_vel(3) + top_pos(3) + ball_rel_top(3) + roll/pitch(2)
+        obs = np.concatenate([ball_pos, self.filtered_ball_vel, top_pos, rel, [roll_norm, pitch_norm]])
+        return obs.astype(np.float32)
+
+    def _compute_rel_xy(self):
+        top_pose = self.top.get_pose(self.data)
+        ball_pose = self.ball.get_pose(self.data)
+        top_pos = np.array(top_pose[0:3], dtype=float)
+        ball_pos = np.array(ball_pose[0:3], dtype=float)
+        quat_xyzw = np.array(top_pose[3:7], dtype=float)
+        if not np.isfinite(quat_xyzw).all() or np.linalg.norm(quat_xyzw) < 1e-6:
+            quat_xyzw = np.array([0.0, 0.0, 0.0, 1.0], dtype=float)
+        rot_world_to_top = Rotation.from_quat(quat_xyzw)
+        rel = rot_world_to_top.inv().apply(ball_pos - top_pos)
+        return float(np.linalg.norm(rel[0:2]))

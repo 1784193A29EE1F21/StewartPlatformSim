@@ -1,0 +1,107 @@
+<mujoco>
+
+    <default>
+        <joint damping="1" solreflimit="0.002 1"/>
+        <position kp="1000000" kv="20000" inheritrange="1"/>
+        <equality solref="0.001 1"/>
+        <default class="leg-slide">
+            <joint type="slide" range="0 0.7" axis="0 0 1" />
+        </default>
+        <default class="no-collision">
+            <geom contype="0" conaffinity="0"/>
+            <default class="leg_down">
+                <geom type="box" size="0.025 0.025 0.48" rgba="0 0 1 1"/>
+            </default>
+            <default class="leg_up">
+                <geom type="box" size="0.01 0.01 0.5" rgba="1 0 0 1"/>
+            </default>
+        </default>
+    </default>
+
+    <worldbody>
+        <body name="ball" pos="0 0 1.18">
+            <joint name="ball_free" type="free"/>
+            <geom name="ball_geom"
+                type="sphere"
+                size="0.10"
+                mass="0.2"
+                rgba="1 0 0 1"/>
+        </body>
+    </worldbody>
+
+    <worldbody>
+        <light pos="0 0 1.5" dir="0 0 -1" directional="true"/>
+
+        <geom name="floor" pos="0 0 0" size="0 0 0.01" type="plane" rgba="0.4 0.4 0.4 1"/>
+        <body name="top" pos="0 0 1">
+            <freejoint/>
+            <geom type="cylinder" size="0.8 0.05" pos="0 0 0.05" rgba="0.6 0.6 0.7 1"/>
+        </body>
+
+        <replicate count="3" euler="0 0 120">
+            <body childclass="no-collision" pos="-0.707 -0.707 0.05" xyaxes="1 -1 0 1 1 0">
+                <geom type="box" pos="-0.02 0.0 0.03" size="0.005 0.01 0.03"/>
+                <geom type="box" pos="0.02 0.0 0.03" size="0.005 0.01  0.03"/>
+                <geom type="cylinder" pos="0 0 0.05" size="0.005 0.02" axisangle="0 1 0 90"/>
+                <body name="leg0" pos="0 0 0.05" euler="-30 20 0">
+                    <joint type="hinge" axis="0 1 0"/>
+                    <joint type="hinge" axis="1 0 0"/>
+
+                    <geom type="cylinder" size="0.005 0.03" axisangle="1 0 0 90"/>
+                    <geom type="box" pos="0 -0.03 0.03" size="0.02 0.005 0.04"/>
+                    <geom type="box" pos="0 0.03 0.03" size="0.02 0.005 0.04"/>
+
+                    <geom class="leg_down" pos="0 0 0.5" rgba="0 0 1 1"/>
+                    <body name="leg_up0" pos="0 0 0.1">
+                        <joint class="leg-slide" name="slide0"/>
+                        <geom class="leg_up" pos="0 0 0.5"/>
+                        <body name="top_connect0" pos="0 0 1">
+                            <geom type="sphere" size="0.02" rgba="1 0 0 1"/>
+                        </body>
+                    </body>
+                </body>
+            </body>
+
+            <body childclass="no-collision" pos="0.707 -0.707 0.05" xyaxes="1 1 0 -1 1 0">
+                <geom type="box" pos="-0.02 0.0 0.03" size="0.005 0.01 0.03"/>
+                <geom type="box" pos="0.02 0.0 0.03" size="0.005 0.01  0.03"/>
+                <geom type="cylinder" pos="0 0 0.05" size="0.005 0.02" axisangle="0 1 0 90"/>
+                <body name="leg1" pos="0 0 0.05" euler="-30 -20 0">
+                    <joint type="hinge" axis="0 1 0"/>
+                    <joint type="hinge" axis="1 0 0"/>
+                    <geom type="cylinder" size="0.005 0.03" axisangle="1 0 0 90"/>
+                    <geom type="box" pos="0 -0.03 0.03" size="0.02 0.005 0.04"/>
+                    <geom type="box" pos="0 0.03 0.03" size="0.02 0.005 0.04"/>
+
+                    <geom class="leg_down" pos="0 0 0.5" rgba="0 0 1 1"/>
+                    <body name="leg_up1" pos="0 0 0.1">
+                        <joint class="leg-slide" name="slide1"/>
+                        <geom class="leg_up" pos="0 0 0.5"/>
+                        <body name="top_connect1" pos="0 0 1">
+                            <geom type="sphere" size="0.02" rgba="1 0 0 1"/>
+                        </body>
+                    </body>
+                </body>
+            </body>
+        </replicate>
+
+    </worldbody>
+
+    <equality>
+        <connect body1="leg_up00" body2="top" anchor="0 0 1"/>
+        <connect body1="leg_up01" body2="top" anchor="0 0 1"/>
+        <connect body1="leg_up02" body2="top" anchor="0 0 1"/>
+        <connect body1="leg_up10" body2="top" anchor="0 0 1"/>
+        <connect body1="leg_up11" body2="top" anchor="0 0 1"/>
+        <connect body1="leg_up12" body2="top" anchor="0 0 1"/>
+    </equality>
+
+    <actuator>
+        <position name="a0" joint="slide00" />
+        <position name="a1" joint="slide10" />
+        <position name="a2" joint="slide01" />
+        <position name="a3" joint="slide11" />
+        <position name="a4" joint="slide02" />
+        <position name="a5" joint="slide12" />
+    </actuator>
+</mujoco>

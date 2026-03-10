@@ -1,0 +1,582 @@
+# train.py
+import argparse
+import random
+import shutil
+from datetime import datetime
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.tensorboard import SummaryWriter
+
+from env_motrix import StewartEnv
+
+
+class Policy(nn.Module):
+    def __init__(self, obs_dim, act_dim=6):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim, 128),
+            nn.Tanh(),
+            nn.Linear(128, 128),
+            nn.Tanh(),
+            nn.Linear(128, act_dim),
+        )
+        self.log_std = nn.Parameter(torch.zeros(act_dim))
+
+    def forward(self, x):
+        mu = self.net(x)
+        std = torch.exp(self.log_std)
+        return mu, std
+
+
+class ValueNet(nn.Module):
+    def __init__(self, obs_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim, 128),
+            nn.Tanh(),
+            nn.Linear(128, 128),
+            nn.Tanh(),
+            nn.Linear(128, 1),
+        )
+
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+
+class RunningMeanStd:
+    def __init__(self, shape, epsilon=1e-4):
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = float(epsilon)
+
+    def update(self, x):
+        x = np.asarray(x, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        batch_mean = np.mean(x, axis=0)
+        batch_var = np.var(x, axis=0)
+        batch_count = x.shape[0]
+        self._update_from_moments(batch_mean, batch_var, batch_count)
+
+    def _update_from_moments(self, batch_mean, batch_var, batch_count):
+        delta = batch_mean - self.mean
+        total_count = self.count + batch_count
+
+        new_mean = self.mean + delta * batch_count / total_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + np.square(delta) * self.count * batch_count / total_count
+        new_var = m2 / total_count
+
+        self.mean = new_mean
+        self.var = np.maximum(new_var, 1e-12)
+        self.count = total_count
+
+    def normalize(self, x, clip=10.0):
+        x = np.asarray(x, dtype=np.float32)
+        norm = (x - self.mean.astype(np.float32)) / np.sqrt(self.var.astype(np.float32) + 1e-8)
+        if clip is not None and clip > 0:
+            norm = np.clip(norm, -clip, clip)
+        return norm.astype(np.float32)
+
+
+def set_global_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def compute_gae(rewards, values, dones, last_value, gamma, lam):
+    adv = np.zeros_like(rewards, dtype=np.float32)
+    gae = 0.0
+    for t in reversed(range(len(rewards))):
+        mask = 1.0 - dones[t]
+        v_next = last_value if t == len(rewards) - 1 else values[t + 1]
+        delta = rewards[t] + gamma * v_next * mask - values[t]
+        gae = delta + gamma * lam * mask * gae
+        adv[t] = gae
+    returns = adv + values
+    return adv, returns
+
+
+def sync_env_params(src_env, dst_env):
+    keys = [
+        "init_tilt_deg",
+        "min_init_tilt_deg",
+        "init_ball_radius_ratio",
+        "still_xy",
+        "still_vel",
+        "still_top_ang_vel",
+        "slow_vel",
+        "still_steps_needed",
+        "vel_smooth",
+        "action_smooth",
+        "k_center",
+        "k_progress",
+        "k_action",
+        "k_action_delta",
+        "k_vel",
+        "k_tilt",
+        "k_time",
+        "k_still",
+        "k_slow",
+        "k_center_bonus",
+        "k_unstable",
+        "k_top_ang",
+        "progress_clip",
+    ]
+    for key in keys:
+        setattr(dst_env, key, getattr(src_env, key))
+
+
+def apply_staged_curriculum(env, epoch, curriculum_epochs):
+    progress = float(epoch) / float(max(1, curriculum_epochs))
+    if progress < 0.40:
+        env.min_init_tilt_deg = 0.5
+        env.init_tilt_deg = 4.0
+        env.init_ball_radius_ratio = 0.10
+    elif progress < 0.75:
+        env.min_init_tilt_deg = 1.5
+        env.init_tilt_deg = 7.0
+        env.init_ball_radius_ratio = 0.22
+    else:
+        env.min_init_tilt_deg = 3.0
+        env.init_tilt_deg = 10.0
+        env.init_ball_radius_ratio = 0.35
+
+
+def evaluate_policy(policy, env, device, obs_rms, obs_norm_clip, episodes, max_steps, seed_base):
+    rng_state = np.random.get_state()
+    was_training = policy.training
+    policy.eval()
+
+    returns = []
+    lengths = []
+    successes = 0
+    for ep in range(episodes):
+        np.random.seed(seed_base + ep)
+        obs = env.reset()
+        ep_return = 0.0
+        ep_len = 0
+        for _ in range(max_steps):
+            obs_norm = obs_rms.normalize(obs, clip=obs_norm_clip)
+            with torch.no_grad():
+                obs_t = torch.tensor(obs_norm, dtype=torch.float32, device=device).unsqueeze(0)
+                mu, _ = policy(obs_t)
+                action = mu.squeeze(0).detach().cpu().numpy()
+            action = np.clip(action, -1.0, 1.0)
+            obs, reward, done, info = env.step(action)
+            ep_return += reward
+            ep_len += 1
+            if done:
+                if isinstance(info, dict) and info.get("reason") in {"still_success", "still_streak"}:
+                    successes += 1
+                break
+        returns.append(ep_return)
+        lengths.append(ep_len)
+
+    np.random.set_state(rng_state)
+    if was_training:
+        policy.train()
+
+    return {
+        "success_rate": float(successes) / float(max(1, episodes)),
+        "mean_return": float(np.mean(returns)) if returns else 0.0,
+        "mean_len": float(np.mean(lengths)) if lengths else 0.0,
+    }
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train PPO policy for Stewart platform.")
+    parser.add_argument("--model", default="model.xml", help="Path to MuJoCo XML model")
+    parser.add_argument("--fast-model", action="store_true", help="Use simplified training model")
+    parser.add_argument("--epochs", type=int, default=2000, help="Number of training epochs")
+    parser.add_argument("--steps-per-rollout", type=int, default=1024, help="Steps collected per epoch")
+    parser.add_argument("--minibatch-size", type=int, default=512, help="PPO minibatch size")
+    parser.add_argument("--update-epochs", type=int, default=4, help="PPO optimization epochs")
+    parser.add_argument("--log-every", type=int, default=5, help="Log every N epochs")
+    parser.add_argument("--save-every", type=int, default=10, help="Save checkpoint every N epochs")
+
+    parser.add_argument("--eval-every", type=int, default=25, help="Evaluate policy every N epochs")
+    parser.add_argument("--eval-episodes", type=int, default=30, help="Episodes per evaluation")
+    parser.add_argument("--eval-max-steps", type=int, default=1200, help="Max steps per eval episode")
+    parser.add_argument("--eval-seed", type=int, default=1234, help="Evaluation seed base")
+
+    parser.add_argument("--seed", type=int, default=42, help="Single training seed")
+    parser.add_argument("--seeds", default="", help="Comma-separated seed list, e.g. 11,22,33")
+    parser.add_argument("--run-name", default="", help="TensorBoard run name override")
+
+    parser.add_argument("--lr-start", type=float, default=1e-4, help="Initial learning rate")
+    parser.add_argument("--lr-end", type=float, default=2e-5, help="Final learning rate")
+    parser.add_argument("--target-kl", type=float, default=0.015, help="Early stop when approx KL exceeds this")
+    parser.add_argument("--ent-coef", type=float, default=0.0007, help="Entropy coefficient")
+    parser.add_argument("--reward-clip", type=float, default=10.0, help="Clip rewards to +/- this value")
+    parser.add_argument("--obs-norm-clip", type=float, default=10.0, help="Clip normalized observations")
+    parser.add_argument("--curriculum-epochs", type=int, default=1200, help="Epochs for staged curriculum")
+
+    parser.add_argument(
+        "--exp",
+        default="baseline",
+        choices=["baseline", "vel_up", "time_up", "vel_time_up"],
+        help="Experiment preset with only 1-2 reward params changed",
+    )
+    parser.add_argument("--k-vel", type=float, default=None, help="Override env k_vel")
+    parser.add_argument("--k-time", type=float, default=None, help="Override env k_time")
+    return parser.parse_args()
+
+
+def parse_seed_list(args):
+    if args.seeds.strip():
+        seeds = []
+        for item in args.seeds.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            seeds.append(int(item))
+        if not seeds:
+            seeds = [args.seed]
+        return seeds
+    return [args.seed]
+
+
+def train_once(args, seed, device, multi_seed=False):
+    set_global_seed(seed)
+
+    model_path = "model_train.xml" if args.fast_model else args.model
+    env = StewartEnv(model_path)
+    eval_env = StewartEnv(model_path)
+
+    exp_presets = {
+        "baseline": {"k_vel": 0.9, "k_time": 0.03},
+        "vel_up": {"k_vel": 1.05, "k_time": 0.03},
+        "time_up": {"k_vel": 0.9, "k_time": 0.04},
+        "vel_time_up": {"k_vel": 1.05, "k_time": 0.04},
+    }
+    preset = exp_presets[args.exp]
+    env.k_vel = preset["k_vel"]
+    env.k_time = preset["k_time"]
+    if args.k_vel is not None:
+        env.k_vel = float(args.k_vel)
+    if args.k_time is not None:
+        env.k_time = float(args.k_time)
+
+    obs = env.reset()
+    obs_dim = obs.shape[0]
+    obs_rms = RunningMeanStd(shape=(obs_dim,))
+    obs_rms.update(obs)
+
+    policy = Policy(obs_dim).to(device)
+    value_net = ValueNet(obs_dim).to(device)
+    optimizer = optim.Adam(
+        list(policy.parameters()) + list(value_net.parameters()),
+        lr=args.lr_start,
+    )
+
+    gamma = 0.99
+    gae_lambda = 0.95
+    clip_eps = 0.2
+    vf_coef = 0.5
+    max_grad_norm = 0.5
+
+    run_name = args.run_name.strip()
+    if not run_name:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_name = f"{args.exp}_kv{env.k_vel:.2f}_kt{env.k_time:.3f}_{stamp}"
+    if multi_seed:
+        run_name = f"{run_name}_s{seed}"
+
+    writer = SummaryWriter(f"runs/stewart/{run_name}")
+
+    suffix = f"_s{seed}" if multi_seed else ""
+    ckpt_latest = f"policy{suffix}.pt"
+    ckpt_train_best = f"policy_best{suffix}.pt"
+    ckpt_eval_best = f"policy_eval_best{suffix}.pt"
+
+    print(
+        f"[train] seed={seed} exp={args.exp} model={model_path} "
+        f"k_vel={env.k_vel:.3f} k_time={env.k_time:.3f} "
+        f"still_xy={env.still_xy:.3f} still_vel={env.still_vel:.3f} "
+        f"still_top_ang={env.still_top_ang_vel:.3f} "
+        f"steps_per_rollout={args.steps_per_rollout} run={run_name}"
+    )
+
+    best_success = -1.0
+    best_return = -1e9
+    best_eval_success = -1.0
+    best_eval_return = -1e9
+
+    for epoch in range(args.epochs):
+        lr_frac = float(epoch) / float(max(1, args.epochs - 1))
+        lr_now = args.lr_start + lr_frac * (args.lr_end - args.lr_start)
+        for group in optimizer.param_groups:
+            group["lr"] = lr_now
+
+        apply_staged_curriculum(env, epoch, args.curriculum_epochs)
+
+        obs_buf = []
+        act_buf = []
+        logp_buf = []
+        rew_train_buf = []
+        rew_raw_buf = []
+        done_buf = []
+        val_buf = []
+        reward_term_sum = {}
+        reward_term_count = {}
+
+        obs = env.reset()
+        obs_rms.update(obs)
+
+        ep_returns = []
+        ep_successes = 0
+        ep_count = 0
+        ep_return = 0.0
+
+        for _ in range(args.steps_per_rollout):
+            obs_norm = obs_rms.normalize(obs, clip=args.obs_norm_clip)
+            obs_t = torch.tensor(obs_norm, dtype=torch.float32, device=device).unsqueeze(0)
+            with torch.no_grad():
+                mu, std = policy(obs_t)
+                dist = torch.distributions.Normal(mu, std)
+                act = dist.sample()
+                logp = dist.log_prob(act).sum(-1)
+                value = value_net(obs_t)
+
+            action = act.squeeze(0).cpu().numpy()
+            next_obs, reward_raw, done, info = env.step(action)
+            obs_rms.update(next_obs)
+
+            if args.reward_clip > 0:
+                reward_train = float(np.clip(reward_raw, -args.reward_clip, args.reward_clip))
+            else:
+                reward_train = float(reward_raw)
+
+            obs_buf.append(obs_norm)
+            act_buf.append(action)
+            logp_buf.append(logp.item())
+            rew_train_buf.append(reward_train)
+            rew_raw_buf.append(float(reward_raw))
+            done_buf.append(float(done))
+            val_buf.append(value.item())
+
+            if isinstance(info, dict):
+                terms = info.get("reward_terms")
+                if isinstance(terms, dict):
+                    for key, value_term in terms.items():
+                        try:
+                            term_value = float(value_term)
+                        except (TypeError, ValueError):
+                            continue
+                        reward_term_sum[key] = reward_term_sum.get(key, 0.0) + term_value
+                        reward_term_count[key] = reward_term_count.get(key, 0) + 1
+
+            ep_return += float(reward_raw)
+            obs = next_obs
+            if done:
+                ep_returns.append(ep_return)
+                ep_count += 1
+                if isinstance(info, dict) and info.get("reason") in {"still_success", "still_streak"}:
+                    ep_successes += 1
+                ep_return = 0.0
+                obs = env.reset()
+                obs_rms.update(obs)
+
+        last_obs_norm = obs_rms.normalize(obs, clip=args.obs_norm_clip)
+        with torch.no_grad():
+            last_value = value_net(
+                torch.tensor(last_obs_norm, dtype=torch.float32, device=device).unsqueeze(0)
+            ).item()
+
+        adv, returns = compute_gae(
+            np.array(rew_train_buf, dtype=np.float32),
+            np.array(val_buf, dtype=np.float32),
+            np.array(done_buf, dtype=np.float32),
+            last_value,
+            gamma,
+            gae_lambda,
+        )
+        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+
+        obs_tensor = torch.tensor(np.array(obs_buf), dtype=torch.float32, device=device)
+        act_tensor = torch.tensor(np.array(act_buf), dtype=torch.float32, device=device)
+        logp_old = torch.tensor(np.array(logp_buf), dtype=torch.float32, device=device)
+        adv_tensor = torch.tensor(adv, dtype=torch.float32, device=device)
+        ret_tensor = torch.tensor(returns, dtype=torch.float32, device=device)
+
+        n = len(obs_buf)
+        idx = np.arange(n)
+
+        approx_kls = []
+        policy_loss = torch.tensor(0.0, dtype=torch.float32, device=device)
+        value_loss = torch.tensor(0.0, dtype=torch.float32, device=device)
+        entropy = torch.tensor(0.0, dtype=torch.float32, device=device)
+        early_stop = False
+        epochs_used = 0
+
+        for _ in range(args.update_epochs):
+            np.random.shuffle(idx)
+            epochs_used += 1
+            for start in range(0, n, args.minibatch_size):
+                mb_idx = idx[start:start + args.minibatch_size]
+                mb_obs = obs_tensor[mb_idx]
+                mb_act = act_tensor[mb_idx]
+                mb_logp_old = logp_old[mb_idx]
+                mb_adv = adv_tensor[mb_idx]
+                mb_ret = ret_tensor[mb_idx]
+
+                mu, std = policy(mb_obs)
+                dist = torch.distributions.Normal(mu, std)
+                logp = dist.log_prob(mb_act).sum(-1)
+                entropy = dist.entropy().sum(-1).mean()
+                value = value_net(mb_obs)
+
+                ratio = torch.exp(logp - mb_logp_old)
+                surr1 = ratio * mb_adv
+                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
+                policy_loss = -torch.min(surr1, surr2).mean()
+                value_loss = 0.5 * (mb_ret - value).pow(2).mean()
+                loss = policy_loss + vf_coef * value_loss - args.ent_coef * entropy
+
+                logratio = logp - mb_logp_old
+                approx_kl = float((((torch.exp(logratio) - 1.0) - logratio)).mean().item())
+                approx_kls.append(approx_kl)
+                if args.target_kl > 0 and approx_kl > args.target_kl:
+                    early_stop = True
+                    break
+
+                optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    list(policy.parameters()) + list(value_net.parameters()),
+                    max_grad_norm,
+                )
+                optimizer.step()
+
+            if early_stop:
+                break
+
+        mean_return = float(np.mean(ep_returns)) if ep_returns else ep_return
+        success_rate = float(ep_successes) / float(ep_count) if ep_count > 0 else float("nan")
+        approx_kl_mean = float(np.mean(approx_kls)) if approx_kls else 0.0
+
+        writer.add_scalar("return/mean_ep", mean_return, epoch)
+        if ep_count > 0:
+            writer.add_scalar("success/rate", success_rate, epoch)
+        writer.add_scalar("episode/ep_count", float(ep_count), epoch)
+        writer.add_scalar("reward/step_mean_raw", float(np.mean(rew_raw_buf)), epoch)
+        writer.add_scalar("reward/step_std_raw", float(np.std(rew_raw_buf)), epoch)
+        writer.add_scalar("reward/step_mean_train", float(np.mean(rew_train_buf)), epoch)
+        writer.add_scalar("reward/step_std_train", float(np.std(rew_train_buf)), epoch)
+        for key in sorted(reward_term_sum.keys()):
+            count = reward_term_count.get(key, 0)
+            if count > 0:
+                writer.add_scalar(f"reward_terms/{key}", reward_term_sum[key] / count, epoch)
+        writer.add_scalar("return/raw_batch", float(np.sum(rew_raw_buf)), epoch)
+        writer.add_scalar("loss/policy", policy_loss.item(), epoch)
+        writer.add_scalar("loss/value", value_loss.item(), epoch)
+        writer.add_scalar("entropy", entropy.item(), epoch)
+        writer.add_scalar("train/lr", lr_now, epoch)
+        writer.add_scalar("train/approx_kl", approx_kl_mean, epoch)
+        writer.add_scalar("train/ppo_early_stop", 1.0 if early_stop else 0.0, epoch)
+        writer.add_scalar("train/update_epochs_used", float(epochs_used), epoch)
+
+        eval_text = ""
+        if args.eval_every > 0 and (epoch % args.eval_every == 0):
+            sync_env_params(env, eval_env)
+            eval_metrics = evaluate_policy(
+                policy=policy,
+                env=eval_env,
+                device=device,
+                obs_rms=obs_rms,
+                obs_norm_clip=args.obs_norm_clip,
+                episodes=args.eval_episodes,
+                max_steps=args.eval_max_steps,
+                seed_base=args.eval_seed + epoch * 1000 + seed * 100000,
+            )
+            eval_success = eval_metrics["success_rate"]
+            eval_return = eval_metrics["mean_return"]
+            eval_len = eval_metrics["mean_len"]
+            writer.add_scalar("eval/success_rate", eval_success, epoch)
+            writer.add_scalar("eval/mean_return", eval_return, epoch)
+            writer.add_scalar("eval/mean_len", eval_len, epoch)
+            eval_text = (
+                f" eval_success={eval_success:.2%}"
+                f" eval_return={eval_return:.1f}"
+                f" eval_len={eval_len:.1f}"
+            )
+
+            better_eval = False
+            if eval_success > best_eval_success + 1e-9:
+                better_eval = True
+            elif abs(eval_success - best_eval_success) <= 1e-9 and eval_return > best_eval_return:
+                better_eval = True
+            if better_eval:
+                best_eval_success = eval_success
+                best_eval_return = eval_return
+                torch.save(policy.state_dict(), ckpt_eval_best)
+
+        if epoch % max(1, args.log_every) == 0:
+            success_text = f"{success_rate:.2%}" if ep_count > 0 else "N/A(ep_count=0)"
+            print(
+                f"[{epoch}] return_mean_ep={mean_return:.2f} "
+                f"batch_return={np.sum(rew_raw_buf):.2f} "
+                f"success_rate={success_text} "
+                f"ep_count={ep_count} "
+                f"kl={approx_kl_mean:.4f} "
+                f"lr={lr_now:.6f}"
+                f"{eval_text}"
+            )
+
+        if ep_count > 0:
+            better = False
+            if success_rate > best_success + 1e-9:
+                better = True
+            elif abs(success_rate - best_success) <= 1e-9 and mean_return > best_return:
+                better = True
+            if better:
+                best_success = success_rate
+                best_return = mean_return
+                torch.save(policy.state_dict(), ckpt_train_best)
+
+        if epoch % max(1, args.save_every) == 0:
+            torch.save(policy.state_dict(), ckpt_latest)
+
+    writer.close()
+    return {
+        "seed": seed,
+        "run_name": run_name,
+        "best_eval_success": best_eval_success,
+        "best_eval_return": best_eval_return,
+        "best_eval_path": ckpt_eval_best,
+    }
+
+
+def main():
+    args = parse_args()
+    seeds = parse_seed_list(args)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[train] device={device} seeds={seeds}")
+
+    results = []
+    multi_seed = len(seeds) > 1
+    for seed in seeds:
+        result = train_once(args, seed=seed, device=device, multi_seed=multi_seed)
+        results.append(result)
+
+    if len(results) > 1:
+        best = max(results, key=lambda r: (r["best_eval_success"], r["best_eval_return"]))
+        if best["best_eval_path"]:
+            shutil.copyfile(best["best_eval_path"], "policy_eval_best.pt")
+            print(
+                f"[train] seed sweep best seed={best['seed']} "
+                f"eval_success={best['best_eval_success']:.2%} "
+                f"eval_return={best['best_eval_return']:.2f}"
+            )
+
+
+if __name__ == "__main__":
+    main()
